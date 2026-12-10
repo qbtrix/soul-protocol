@@ -1562,24 +1562,27 @@ async def soul_health(
 async def soul_cleanup(
     dry_run: bool = True,
     orphan_nodes: bool = False,
+    misattributed: bool = True,
     soul: str | None = None,
 ) -> str:
     """Run cleanup on the soul — deduplicate memories and remove stale evals.
 
-    Identifies near-duplicate memories (>80% overlap) across all tiers and
-    removes stale evaluation procedural entries. Use dry_run=true (default)
-    to preview what would be cleaned.
+    Identifies near-duplicate memories (>80% overlap) across all tiers,
+    removes stale evaluation procedural entries, and removes facts about the
+    user that were extracted from the agent's own words by older versions.
+    Use dry_run=true (default) to preview what would be cleaned.
 
     Args:
         dry_run: If true, report what would be cleaned without changing anything
         orphan_nodes: If true, also prune orphan graph nodes (default false)
+        misattributed: If true, remove user-facts taken from agent turns (default true)
         soul: Target soul name (uses active soul if omitted)
     """
 
     from ..runtime.health import CleanupResult, execute_cleanup, plan_cleanup
 
     s = await _resolve_soul(soul)
-    actions = await plan_cleanup(s, orphan_nodes=orphan_nodes)
+    actions = await plan_cleanup(s, orphan_nodes=orphan_nodes, misattributed=misattributed)
 
     result = CleanupResult(soul_name=s.name, status="dry_run" if actions else "clean")
     result.actions = actions

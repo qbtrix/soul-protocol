@@ -7,6 +7,10 @@
 # so logic never drifts between entry points.
 # Updated: #288 review — keep bond/skill issues structured, preserve MCP
 #   cleanup response compatibility, and count only actual removals.
+# Updated: 2026-12-10 (fix/speaker-attribution) — audit_health() reports and
+#   plan_cleanup() removes "misattributed" facts: user-facts that older
+#   versions extracted from the agent's own words ("User is sorry",
+#   "User is always angry"). See runtime/memory/attribution.py.
 
 from __future__ import annotations
 
@@ -51,6 +55,7 @@ class HealthReport:
     low_importance_count: int = 0
     stale_eval_count: int = 0
     orphan_node_count: int = 0
+    misattributed_count: int = 0
     bond_issues: list[str] = field(default_factory=list)
     skill_issues: list[str] = field(default_factory=list)
 
@@ -69,6 +74,11 @@ class HealthReport:
             issues.append(f"{self.duplicate_count} duplicate memories (>80% overlap)")
         if self.orphan_node_count > 10:
             issues.append(f"{self.orphan_node_count} orphan graph nodes")
+        if self.misattributed_count > 0:
+            issues.append(
+                f"{self.misattributed_count} facts about the user taken from the "
+                "agent's own words (run cleanup to remove)"
+            )
         return issues
 
     def to_dict(self) -> dict[str, Any]:
@@ -91,6 +101,7 @@ class HealthReport:
             "low_importance": self.low_importance_count,
             "stale_evals": self.stale_eval_count,
             "orphan_nodes": self.orphan_node_count,
+            "misattributed": self.misattributed_count,
             "bond_issues": self.bond_issues,
             "skill_issues": self.skill_issues,
             "issues": self.issues,
@@ -102,7 +113,9 @@ class HealthReport:
 class CleanupAction:
     """A single cleanup action (dedup, stale_evals, orphan_nodes, etc.)."""
 
-    action_type: str  # "dedup" | "stale_evals" | "orphan_nodes" | "low_importance"
+    action_type: (
+        str  # "dedup" | "stale_evals" | "orphan_nodes" | "low_importance" | "misattributed"
+    )
     tier: str  # "episodic" | "semantic" | "procedural" | "graph"
     item_ids: set | list = field(default_factory=set)
 
@@ -156,6 +169,7 @@ async def audit_health(soul: Soul) -> HealthReport:
     This is the single source of truth for health checks.  Both the CLI
     ``health`` command and the MCP ``soul_health`` tool call this.
     """
+    from soul_protocol.runtime.memory.attribution import find_misattributed_facts
     from soul_protocol.runtime.memory.compression import MemoryCompressor
 
     mm = soul.memory
@@ -183,6 +197,9 @@ async def audit_health(soul: Soul) -> HealthReport:
     # Orphan graph nodes (nodes not referenced in any memory)
     all_content = " ".join(m.content for m in all_mems)
     orphan_nodes = [n for n in graph_nodes if n.lower() not in all_content.lower() and len(n) > 2]
+
+    # Facts about the user that came from the agent's own words
+    misattributed = find_misattributed_facts(semantic, episodic)
 
     # Bond sanity
     bond = soul.bond
@@ -215,6 +232,7 @@ async def audit_health(soul: Soul) -> HealthReport:
         low_importance_count=len(low_imp),
         stale_eval_count=len(stale_proc),
         orphan_node_count=len(orphan_nodes),
+        misattributed_count=len(misattributed),
         bond_issues=bond_issues,
         skill_issues=skill_issues,
     )
@@ -232,6 +250,7 @@ async def plan_cleanup(
     stale_evals: bool = True,
     orphan_nodes: bool = True,
     low_importance: int = 0,
+    misattributed: bool = True,
 ) -> list[CleanupAction]:
     """Plan cleanup actions without executing them.
 
@@ -239,10 +258,18 @@ async def plan_cleanup(
     removed.  The CLI renders this as a preview; the MCP returns it as
     a ``dry_run`` JSON response.
     """
+    from soul_protocol.runtime.memory.attribution import find_misattributed_facts
     from soul_protocol.runtime.memory.compression import MemoryCompressor
 
     mm = soul.memory
     actions: list[CleanupAction] = []
+
+    # 0. Facts about the user that older versions took from the agent's
+    # own words. Runs first so dedup doesn't keep a bad fact over a good one.
+    if misattributed:
+        bad = find_misattributed_facts(mm.semantic_facts(), mm.episodic_entries())
+        if bad:
+            actions.append(CleanupAction("misattributed", "semantic", {f.id for f in bad}))
 
     # 1. Deduplicate
     if dedup:
@@ -312,7 +339,7 @@ async def execute_cleanup(soul: Soul, actions: list[CleanupAction]) -> int:
                     mm.graph_remove_entity(node)
                     existing_nodes.discard(node)
                     removed += 1
-        elif action.action_type in ("dedup", "stale_evals", "low_importance"):
+        elif action.action_type in ("dedup", "stale_evals", "low_importance", "misattributed"):
             for mid in action.item_ids:
                 did_remove = False
                 if action.tier == "episodic":

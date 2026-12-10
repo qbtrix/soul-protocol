@@ -1,4 +1,17 @@
 # memory/manager.py — MemoryManager facade orchestrating all memory subsystems.
+# Updated: 2026-12-10 (fix/speaker-attribution) — Facts about the user are now
+#   only extracted from the user's own turn. FACT_PATTERNS is split into
+#   USER_FACT_PATTERNS (run on user text only) and CONVERSATION_FACT_PATTERNS
+#   (recommendations/comparisons, run on the whole exchange). Previously the
+#   agent's own words ("I'm sorry", role-play "I'm always angry") became
+#   "User is sorry" / "User is always angry" and were recalled into later
+#   sessions, changing how the agent treated the user. observe() now runs
+#   every extracted fact — heuristic, LLM, DSPy, or custom engine — through
+#   attribution.filter_misattributed_facts() before storage. Transient states
+#   ("I'm sorry", "I'm so frustrated") are no longer stored as permanent
+#   "User is …" facts. Entity first-person relations ("I use X") likewise
+#   only come from the user's turn. Leading word boundaries added so "Hi am"
+#   or "taxi I" can't trigger first-person patterns.
 # Updated: 2026-07-18 (#284) — Added public tier access API: episodic_entries(),
 #   semantic_facts(), procedural_entries(), social_entries(), graph_entities(),
 #   graph_edges(), clear_graph(), rebuild_graph(), custom_layer_entries().
@@ -143,6 +156,14 @@ from soul_protocol.runtime.memory.attention import (
     is_significant,
     overall_significance,
 )
+from soul_protocol.runtime.memory.attribution import (
+    SPEAKER_CONVERSATION,
+    SPEAKER_KEY,
+    SPEAKER_USER,
+    filter_misattributed_facts,
+    non_user_text,
+    user_text,
+)
 from soul_protocol.runtime.memory.contradiction import ContradictionDetector
 from soul_protocol.runtime.memory.core import CoreMemoryManager
 from soul_protocol.runtime.memory.dedup import _jaccard_similarity, reconcile_fact
@@ -177,37 +198,43 @@ logger = logging.getLogger(__name__)
 # Heuristic fact-extraction patterns
 # Each tuple: (compiled_regex, importance_score, template_string)
 # Templates use {0}, {1}, ... for captured groups.
+#
+# USER_FACT_PATTERNS describe the user ("I am…", "my name is…") and are ONLY
+# ever run over text the user said. Running them over the agent's reply turns
+# the agent's self-talk into facts about the user — never do that.
+# CONVERSATION_FACT_PATTERNS capture knowledge exchanged in the conversation
+# (recommendations, comparisons) and may come from either side.
 # ---------------------------------------------------------------------------
 
-FACT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = [
-    (re.compile(r"my name is (\w+)", re.IGNORECASE), 9, "User's name is {0}"),
+USER_FACT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = [
+    (re.compile(r"\bmy name is (\w+)", re.IGNORECASE), 9, "User's name is {0}"),
     (
-        re.compile(r"i(?:'m| am) (?:a |an )?(\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi(?:'m| am) (?:a |an )?(\w[\w\s]{2,30})", re.IGNORECASE),
         7,
         "User is {0}",
     ),
     (
-        re.compile(r"i (?:prefer|like|love) (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi (?:prefer|like|love) (\w[\w\s]{2,30})", re.IGNORECASE),
         7,
         "User prefers {0}",
     ),
     (
-        re.compile(r"i (?:hate|dislike|don'?t like) (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi (?:hate|dislike|don'?t like) (\w[\w\s]{2,30})", re.IGNORECASE),
         7,
         "User dislikes {0}",
     ),
     (
-        re.compile(r"i (?:use|work with|am using) (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi (?:use|work with|am using) (\w[\w\s]{2,30})", re.IGNORECASE),
         6,
         "User uses {0}",
     ),
     (
-        re.compile(r"i(?:'m| am) (?:building|creating|making) (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi(?:'m| am) (?:building|creating|making) (\w[\w\s]{2,30})", re.IGNORECASE),
         7,
         "User is building {0}",
     ),
     (
-        re.compile(r"i (?:work at|work for) (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi (?:work at|work for) (\w[\w\s]{2,30})", re.IGNORECASE),
         8,
         "User works at {0}",
     ),
@@ -215,13 +242,13 @@ FACT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = [
     # These patterns catch updates like "I moved to X" or "I joined Y" that
     # the verb-fact ContradictionDetector needs a stored fact to supersede.
     (
-        re.compile(r"i (?:moved?|relocated?) to (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi (?:moved?|relocated?) to (\w[\w\s]{2,30})", re.IGNORECASE),
         8,
         "User lives in {0}",
     ),
     (
         re.compile(
-            r"i (?:\w+ )?(?:joined?|started? at|started? working at)"
+            r"\bi (?:\w+ )?(?:joined?|started? at|started? working at)"
             r" (\w[\w\s]{2,20}?)(?:\s+(?:last|next|this)\s+\w+|[!.,]|$)",
             re.IGNORECASE,
         ),
@@ -230,29 +257,59 @@ FACT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = [
     ),
     # ---
     (
-        re.compile(r"i(?:'m| am) from (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi(?:'m| am) from (\w[\w\s]{2,30})", re.IGNORECASE),
         7,
         "User is from {0}",
     ),
     (
-        re.compile(r"i live in (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bi live in (\w[\w\s]{2,30})", re.IGNORECASE),
         7,
         "User lives in {0}",
     ),
     (
-        re.compile(r"my favorite (\w+) is (\w[\w\s]{2,30})", re.IGNORECASE),
+        re.compile(r"\bmy favorite (\w+) is (\w[\w\s]{2,30})", re.IGNORECASE),
         6,
         "User's favorite {0} is {1}",
     ),
     # --- v0.2.3: Q&A knowledge extraction patterns ---
     (
         re.compile(
-            r"how (?:do|can|should|would) (?:i|you|we) ([^.!?\n]{3,50})",
+            r"\bhow (?:do|can|should|would) (?:i|you|we) ([^.!?\n]{3,50})",
             re.IGNORECASE,
         ),
         5,
         "User asked about {0}",
     ),
+    (
+        re.compile(
+            r"(?:getting|having|seeing|encountering|returns?|got|get)"
+            r" ([^.!?\n]{3,30}?) errors?",
+            re.IGNORECASE,
+        ),
+        5,
+        "User encountered {0} errors",
+    ),
+    (
+        re.compile(r"\bi (?:want|need|have) to ([^.!?\n]{3,30})", re.IGNORECASE),
+        6,
+        "User wants to {0}",
+    ),
+    (
+        re.compile(r"\bi(?:'m| am) trying to ([^.!?\n]{3,30})", re.IGNORECASE),
+        6,
+        "User is trying to {0}",
+    ),
+    (
+        re.compile(
+            r"\bi(?:'m| am) (?:learning|studying|new to) (\w[^.!?\n]{2,30})",
+            re.IGNORECASE,
+        ),
+        6,
+        "User is learning {0}",
+    ),
+]
+
+CONVERSATION_FACT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = [
     (
         re.compile(
             r"\buse ([\w().\-]+(?:\s[\w().\-]+){0,4})"
@@ -279,34 +336,29 @@ FACT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = [
         5,
         "Comparison discussed: {0} vs {1}",
     ),
-    (
-        re.compile(
-            r"(?:getting|having|seeing|encountering|returns?|got|get)"
-            r" ([^.!?\n]{3,30}?) errors?",
-            re.IGNORECASE,
-        ),
-        5,
-        "User encountered {0} errors",
-    ),
-    (
-        re.compile(r"i (?:want|need|have) to ([^.!?\n]{3,30})", re.IGNORECASE),
-        6,
-        "User wants to {0}",
-    ),
-    (
-        re.compile(r"i(?:'m| am) trying to ([^.!?\n]{3,30})", re.IGNORECASE),
-        6,
-        "User is trying to {0}",
-    ),
-    (
-        re.compile(
-            r"i(?:'m| am) (?:learning|studying|new to) (\w[^.!?\n]{2,30})",
-            re.IGNORECASE,
-        ),
-        6,
-        "User is learning {0}",
-    ),
 ]
+
+# Back-compat: the full list, for callers that imported FACT_PATTERNS.
+FACT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = (
+    USER_FACT_PATTERNS + CONVERSATION_FACT_PATTERNS
+)
+
+# "I'm <state>" describes how the user feels right now, not who they are.
+# Storing "User is sorry" / "User is so frustrated" as a permanent fact makes
+# the agent treat the user as permanently upset in later sessions.
+_TRANSIENT_STATE_WORDS: frozenset[str] = frozenset(
+    {
+        "sorry", "not", "so", "just", "glad", "happy", "sure", "unsure",
+        "afraid", "going", "gonna", "back", "here", "there", "done", "fine",
+        "ok", "okay", "still", "also", "really", "very", "too", "kinda",
+        "confused", "frustrated", "angry", "annoyed", "upset", "mad", "sad",
+        "tired", "exhausted", "stressed", "worried", "bored", "stuck",
+        "thinking", "wondering", "curious", "excited", "lost",
+        "always", "never", "about", "getting", "having", "looking", "trying",
+        "pretty", "quite", "kind", "sort", "busy", "late", "ready", "new",
+        "on", "in", "at", "with", "the", "that", "this", "it", "all",
+    }
+)  # fmt: skip
 
 # ---------------------------------------------------------------------------
 # Heuristic-type → typed-ontology translation (#190).
@@ -404,14 +456,14 @@ KNOWN_TECH: set[str] = {
 }
 
 ENTITY_RELATIONS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"i (?:use|am using|work with)\b", re.IGNORECASE), "uses"),
+    (re.compile(r"\bi (?:use|am using|work with)\b", re.IGNORECASE), "uses"),
     (
-        re.compile(r"i(?:'m| am) (?:building|creating|making)\b", re.IGNORECASE),
+        re.compile(r"\bi(?:'m| am) (?:building|creating|making)\b", re.IGNORECASE),
         "builds",
     ),
-    (re.compile(r"i (?:prefer|like|love)\b", re.IGNORECASE), "prefers"),
-    (re.compile(r"i (?:work at|work for)\b", re.IGNORECASE), "works_at"),
-    (re.compile(r"i(?:'m| am) (?:learning|studying)\b", re.IGNORECASE), "learns"),
+    (re.compile(r"\bi (?:prefer|like|love)\b", re.IGNORECASE), "prefers"),
+    (re.compile(r"\bi (?:work at|work for)\b", re.IGNORECASE), "works_at"),
+    (re.compile(r"\bi(?:'m| am) (?:learning|studying)\b", re.IGNORECASE), "learns"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -424,17 +476,17 @@ _TOPIC_CAPTURE = r"(\w[\w-]*(?:\s+\w[\w-]*){0,4})"
 
 _TOPIC_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
     # "I'm a backend engineer" / "I am a data scientist"
-    (re.compile(r"i(?:'m| am) (?:a |an )" + _TOPIC_CAPTURE, re.IGNORECASE), "role", "is"),
+    (re.compile(r"\bi(?:'m| am) (?:a |an )" + _TOPIC_CAPTURE, re.IGNORECASE), "role", "is"),
     # "I work on the API layer" / "I work on machine learning"
-    (re.compile(r"i work on " + _TOPIC_CAPTURE, re.IGNORECASE), "topic", "works_on"),
+    (re.compile(r"\bi work on " + _TOPIC_CAPTURE, re.IGNORECASE), "topic", "works_on"),
     # "I'm interested in distributed systems"
     (
-        re.compile(r"i(?:'m| am) interested in " + _TOPIC_CAPTURE, re.IGNORECASE),
+        re.compile(r"\bi(?:'m| am) interested in " + _TOPIC_CAPTURE, re.IGNORECASE),
         "topic",
         "interested_in",
     ),
     # "I'm working on a new feature" / "I'm working on soul protocol"
-    (re.compile(r"i(?:'m| am) working on " + _TOPIC_CAPTURE, re.IGNORECASE), "topic", "works_on"),
+    (re.compile(r"\bi(?:'m| am) working on " + _TOPIC_CAPTURE, re.IGNORECASE), "topic", "works_on"),
     # "at Google" / "at Acme Corp" (organization)
     (
         re.compile(r"(?:work|working) (?:at|for) ((?:[A-Z][\w]*(?:\s+[A-Z][\w]*){0,3}))"),
@@ -451,14 +503,14 @@ _TOPIC_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
     ),
     # "I manage a team" / "I lead the engineering team"
     (
-        re.compile(r"i (?:manage|lead|run|own) (?:a |the )?" + _TOPIC_CAPTURE, re.IGNORECASE),
+        re.compile(r"\bi (?:manage|lead|run|own) (?:a |the )?" + _TOPIC_CAPTURE, re.IGNORECASE),
         "topic",
         "manages",
     ),
     # "we're building X" / "we are building X"
     (
         re.compile(
-            r"we(?:'re| are) (?:building|creating|making|developing) " + _TOPIC_CAPTURE,
+            r"\bwe(?:'re| are) (?:building|creating|making|developing) " + _TOPIC_CAPTURE,
             re.IGNORECASE,
         ),
         "project",
@@ -575,9 +627,22 @@ _FACT_PREFIXES: list[str] = [
 ]
 
 
+# A trailing emoticon/emoji standing as its own word: " :)", " ;-P", " <3", " 😄".
+# Requires leading whitespace so code like "parse()" is never touched.
+_TRAILING_EMOTICON_RE = re.compile(
+    r"\s+(?:[:;=xX8][-'o^]?[)(\]\[dDpP/\\|*3]+|<3|\^_?\^|[\U0001F300-\U0001FAFF\u2600-\u27BF]+)\s*$"
+)
+
+
 def _clean_captured(text: str) -> str:
-    """Strip whitespace and trailing punctuation from a regex capture."""
-    return text.strip().rstrip(".,;:!?")
+    """Strip whitespace, trailing emoticons, and trailing punctuation from a capture."""
+    text = text.strip()
+    while True:
+        stripped = _TRAILING_EMOTICON_RE.sub("", text)
+        if stripped == text:
+            break
+        text = stripped
+    return text.rstrip(".,;:!?")
 
 
 def _token_overlap_score(a: str, b: str) -> float:
@@ -1043,6 +1108,17 @@ class MemoryManager:
             self._semantic.facts(),
             significance=sig_score,
         )
+        # Speaker attribution guard — whichever extractor produced these
+        # (heuristic, LLM, DSPy, custom engine), a fact about the user is
+        # only stored if the user actually said it. Never store the agent's
+        # own words ("I'm sorry", role-play) as facts about the user.
+        facts, misattributed = filter_misattributed_facts(facts, interaction)
+        if misattributed:
+            logger.debug(
+                "Dropped %d misattributed user fact(s): %s",
+                len(misattributed),
+                [f.content for f in misattributed],
+            )
         # v0.4.0 (#46) — stamp user_id on each newly extracted fact before
         # dedup. Stamping pre-storage keeps the entry consistent across the
         # MERGE/CREATE branches without re-walking after add().
@@ -1956,23 +2032,28 @@ class MemoryManager:
     # ---- Extraction helpers ----
 
     def extract_facts(self, interaction: Interaction) -> list[MemoryEntry]:
-        """Extract semantic facts from an interaction using heuristic patterns."""
-        user = interaction.user_input.rstrip(" .")
-        agent = interaction.agent_output.rstrip(" .")
-        combined = f"{user}. {agent}" if agent else user
+        """Extract semantic facts from an interaction using heuristic patterns.
+
+        Facts about the user are taken only from the user's own turn(s);
+        the agent's reply is used only for conversation-level knowledge
+        (recommendations, comparisons). See ``attribution.py``.
+        """
+        user = user_text(interaction).rstrip(" .")
+        others = non_user_text(interaction).rstrip(" .")
+        combined = f"{user}. {others}" if others else user
         extracted: list[MemoryEntry] = []
         seen_contents: set[str] = set()
 
         existing_facts = [f.content for f in self._semantic.facts()]
 
-        for pattern, importance, template in FACT_PATTERNS:
-            for match in pattern.finditer(combined):
-                groups = [_clean_captured(g) for g in match.groups()]
-                if not all(groups):
-                    continue
-
-                content = template.format(*groups)
-
+        passes = [
+            (USER_FACT_PATTERNS, user, SPEAKER_USER),
+            (CONVERSATION_FACT_PATTERNS, combined, SPEAKER_CONVERSATION),
+        ]
+        for patterns, text, speaker in passes:
+            if not text:
+                continue
+            for content, importance in self._match_fact_patterns(patterns, text):
                 if content in seen_contents:
                     continue
 
@@ -1988,10 +2069,29 @@ class MemoryManager:
                         type=MemoryType.SEMANTIC,
                         content=content,
                         importance=importance,
+                        metadata={SPEAKER_KEY: speaker},
                     )
                 )
 
         return extracted
+
+    @staticmethod
+    def _match_fact_patterns(
+        patterns: list[tuple[re.Pattern[str], int, str]], text: str
+    ) -> list[tuple[str, int]]:
+        """Apply fact patterns to ``text``; return (content, importance) pairs."""
+        results: list[tuple[str, int]] = []
+        for pattern, importance, template in patterns:
+            for match in pattern.finditer(text):
+                groups = [_clean_captured(g) for g in match.groups()]
+                if not all(groups):
+                    continue
+                if template == "User is {0}":
+                    first_word = groups[0].split()[0].lower()
+                    if first_word in _TRANSIENT_STATE_WORDS:
+                        continue
+                results.append((template.format(*groups), importance))
+        return results
 
     def extract_entities(self, interaction: Interaction) -> list[dict]:
         """Extract named entities from an interaction using heuristics.
@@ -2003,7 +2103,11 @@ class MemoryManager:
         - relationships: list[dict]  (edges to other named entities:
               [{"target": str, "relation": str}, ...])
         """
-        combined = f"{interaction.user_input} {interaction.agent_output}"
+        # Named things (tech, people) can come from either side, but
+        # first-person relations ("I use X", "I'm a Y") and topic captures
+        # describe the user and are only read from the user's own turn.
+        user = user_text(interaction)
+        combined = f"{user} {non_user_text(interaction)}"
         entities: dict[str, dict] = {}
 
         words = re.findall(r"[\w][\w\-]*", combined)
@@ -2039,7 +2143,7 @@ class MemoryManager:
 
         # --- Topic extraction pass: capture concepts from natural speech ---
         for topic_pattern, entity_type, relation in _TOPIC_PATTERNS:
-            for match in topic_pattern.finditer(combined):
+            for match in topic_pattern.finditer(user):
                 raw_name = match.group(1).strip().rstrip(".,;:!?")
                 # Trim trailing stop words (regex may capture "X and I", "X the", etc.)
                 words = raw_name.split()
@@ -2067,7 +2171,7 @@ class MemoryManager:
                     rel_pattern.pattern + r"\s+" + re.escape(name),
                     re.IGNORECASE,
                 )
-                if context_pat.search(combined):
+                if context_pat.search(user):
                     entity_info["relation"] = relation
                     if relation == "builds":
                         entity_info["type"] = "project"

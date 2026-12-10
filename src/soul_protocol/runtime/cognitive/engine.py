@@ -1,4 +1,7 @@
 # cognitive/engine.py — CognitiveEngine protocol, HeuristicEngine, CognitiveProcessor.
+# Updated: 2026-12-10 (fix/speaker-attribution) — LLM extract_facts() keeps the
+#   per-fact "speaker" field in metadata so MemoryManager.observe() can reject
+#   facts about the user that came from the agent's own words.
 # Updated: 2026-03-13 — Removed "from" from _PROFILE_KEYWORDS and "may" from
 #   _EVENT_KEYWORDS to prevent false positive classifications.
 # Updated: Phase 2 memory-runtime-v2
@@ -504,11 +507,17 @@ class CognitiveProcessor:
 
             entries: list[MemoryEntry] = []
             for item in data:
+                metadata: dict = {}
+                speaker = item.get("speaker")
+                if isinstance(speaker, str) and speaker.strip():
+                    # Enforced by attribution.filter_misattributed_facts().
+                    metadata["speaker"] = speaker.strip().lower()
                 entries.append(
                     MemoryEntry(
                         type=MemoryType.SEMANTIC,
                         content=item["content"],
                         importance=min(10, max(1, int(item.get("importance", 5)))),
+                        metadata=metadata,
                     )
                 )
             self._enrich_facts(entries, significance)

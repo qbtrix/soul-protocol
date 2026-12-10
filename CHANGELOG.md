@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [Unreleased]
+
+### Fix: agent's own words stored as facts about the user
+
+Users reported agents "behaving badly" after Soul was added. Root cause: the heuristic fact extractor ran its first-person patterns ("I am…", "I hate…", "my name is…") over the user's message **and the agent's reply joined together**, so the agent's own words became facts about the user — "You're right, I'm sorry, I made that up" → `User is sorry`; a requested pirate joke ("I hate water and I'm always angry!") → `User is always angry`, `User dislikes water`. These were recalled into later sessions and changed how the agent treated the user. Present since v0.2.3.
+
+- **Fix:** Facts about the user are extracted only from user-role turns (`user`/`human`). Patterns are split into `USER_FACT_PATTERNS` and `CONVERSATION_FACT_PATTERNS` (recommendations, comparisons — may come from either side). `FACT_PATTERNS` remains as the combined list for back-compat.
+- **Fix:** Entity first-person relations ("I use X" → `uses`) and topic captures likewise only read the user's turn.
+- **New guard:** `MemoryManager.observe()` passes every extracted fact — heuristic, LLM, DSPy, or custom engine — through `runtime/memory/attribution.filter_misattributed_facts()`. A fact about the user is dropped when its extractor declared a non-user speaker, or when its content words come from the agent's turn rather than the user's. Stored facts carry `metadata["speaker"]` (`user` / `conversation`).
+- **LLM prompt:** `FACT_EXTRACTION_PROMPT` spells out attribution rules and asks for a per-fact `speaker`; the entity prompt only allows user relations the user stated.
+- **Behaviour change:** Momentary states ("I'm sorry", "I'm so frustrated", "I'm not sure") are no longer stored as permanent `User is …` facts. First-person patterns now require a word boundary (`Wifi am online` no longer matches `i am`). Trailing emoticons/emoji (`:)`, `;-P`, `😄`) are trimmed from captured facts.
+- **Cleanup for existing souls:** `soul health` / `soul_health` report misattributed facts; `soul cleanup` / `soul_cleanup` remove them (on by default, dry-run unless `--apply` / `dry_run=false`, backup first; `--no-misattributed` / `misattributed=false` to skip). Detection re-derives provenance from episodic history and only flags facts an agent turn fully explains and no user turn does.
+
 ## [0.5.0] — 2026-10-28
 
 ### Game profile ships mechanisms; demo defaults move to `examples/game`

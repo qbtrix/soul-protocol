@@ -1658,11 +1658,11 @@ Shows a panel with:
 - Memory tier counts (episodic, semantic, procedural, social)
 - Knowledge graph nodes, skills, evaluation history count
 - Bond strength and interaction count
-- Issues: duplicates (>80% overlap), orphan graph nodes, skill/bond integrity
+- Issues: duplicates (>80% overlap), orphan graph nodes, skill/bond integrity, facts about the user taken from the agent's own words
 
 ### `soul cleanup <path>`
 
-Remove duplicates, stale evaluations, and orphan graph nodes.
+Remove duplicates, stale evaluations, orphan graph nodes, and facts about the user that older versions extracted from the agent's own words (e.g. `User is sorry` from the agent saying "I'm sorry").
 
 ```bash
 soul cleanup .soul/ --dry-run          # preview without changes
@@ -1679,6 +1679,7 @@ soul cleanup .soul/ --low-importance 2 # remove memories with importance ≤ 2
 | `--stale-evals / --no-stale-evals` | Toggle stale evaluation procedural cleanup (default: on) |
 | `--orphan-nodes / --no-orphan-nodes` | Toggle orphan graph node cleanup (default: on) |
 | `--low-importance N` | Remove memories with importance ≤ N (default: 0 = skip) |
+| `--misattributed / --no-misattributed` | Toggle removal of user-facts taken from agent turns (default: on) |
 
 ### `soul repair <path>`
 
