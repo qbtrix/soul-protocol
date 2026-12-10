@@ -1,4 +1,8 @@
 # cognitive/prompts.py — Prompt templates for LLM-powered cognitive tasks.
+# Updated: 2026-12-10 (fix/speaker-attribution) — FACT_EXTRACTION_PROMPT now
+#   spells out speaker attribution (agent lines never become user facts) and
+#   asks for a "speaker" field; entity relations to the user must come from
+#   the user's own words.
 # Created: v0.2.1 — Each template includes a [TASK:xxx] marker for routing
 #   and a clear JSON output schema. Used by CognitiveProcessor to construct
 #   prompts for the CognitiveEngine.
@@ -39,9 +43,23 @@ Conversation:
   User: {user_input}
   Agent: {agent_output}
 
-Return JSON array of facts:
-[{{"content": "<fact statement>", "importance": <1-10>}}]
+Attribution rules (critical):
+- A fact about the user ("User is…", "User prefers…") must come from what \
+the USER said. The user's own words are the only evidence about the user.
+- The Agent's lines are the assistant talking. When the Agent says "I'm \
+sorry", "I made a mistake", "I love this", or speaks in character during \
+role-play, that describes the AGENT, never the user. Do not turn it into a \
+fact about the user.
+- Do not store momentary feelings ("frustrated right now", "sorry") as \
+lasting traits.
+- Advice or knowledge the Agent gave may be recorded, but phrase it as \
+knowledge (e.g. "Recommendation: use X for Y"), not as a fact about the user.
 
+Return JSON array of facts:
+[{{"content": "<fact statement>", "importance": <1-10>, \
+"speaker": "<user|agent>"}}]
+
+"speaker" is who said the words this fact is based on.
 Only include facts that would be useful to remember long-term.
 Return [] if no notable facts."""
 
@@ -67,7 +85,7 @@ Return a JSON array (and only a JSON array, no prose):
   {{
     "name": "<entity name>",
     "type": "<typed-ontology kind>",
-    "relation": "<first-person relation to user, optional>",
+    "relation": "<first-person relation to user, ONLY if the User said it, optional>",
     "relations": [
       {{"target": "<other entity>", "relation": "<predicate>", "weight": 0.0-1.0}}
     ]

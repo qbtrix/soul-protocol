@@ -3597,10 +3597,24 @@ def health_cmd(path):
 @click.option(
     "--low-importance", type=int, default=0, help="Remove memories with importance ≤ N (0=skip)."
 )
+@click.option(
+    "--misattributed/--no-misattributed",
+    default=True,
+    help="Remove facts about the user that were taken from the agent's own words.",
+)
 def cleanup_cmd(
-    path, apply_changes, auto_mode, dry_run, dedup, stale_evals, orphan_nodes, low_importance
+    path,
+    apply_changes,
+    auto_mode,
+    dry_run,
+    dedup,
+    stale_evals,
+    orphan_nodes,
+    low_importance,
+    misattributed,
 ):
-    """Clean up a soul — remove duplicates, stale evals, orphan nodes.
+    """Clean up a soul — remove duplicates, stale evals, orphan nodes,
+    and facts about the user that came from the agent's own words.
 
     Dry-run by default — shows the plan without touching the soul. Pass
     --apply to actually execute. Before any destructive write, a
@@ -3618,6 +3632,7 @@ def cleanup_cmd(
             stale_evals=stale_evals,
             orphan_nodes=orphan_nodes,
             low_importance=low_importance,
+            misattributed=misattributed,
         )
 
         if not actions:
@@ -3642,6 +3657,15 @@ def cleanup_cmd(
                 console.print(
                     f"  [yellow]Remove {count} low-importance memories from {action.tier}[/]"
                 )
+            elif action.action_type == "misattributed":
+                console.print(
+                    f"  [yellow]Remove {count} facts about the user that came from "
+                    "the agent's own words[/]"
+                )
+                semantic_by_id = {m.id: m for m in soul.memory.semantic_facts()}
+                for mid in list(action.item_ids)[:10]:
+                    if mid in semantic_by_id:
+                        console.print(f"    - {semantic_by_id[mid].content}")
 
         console.print(f"\n  [bold]Total: {total_removals} items to remove[/]")
 
